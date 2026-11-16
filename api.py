@@ -2683,7 +2683,9 @@ async def add_tt(data: dict) -> dict:
         "payload": data,
     })
 
-    return {"success": True, "message": "Новая торговая точка успешно добавлена!"}
+    return {"success": True,
+            "message": "Заявка на новую точку отправлена оператору. Точка появится "
+                       "у вас после того, как оператор заведёт её в системе."}
 
 
 # ======================================================================
@@ -2823,7 +2825,71 @@ async def pending_requests(search: str = "", limit: int = 200) -> dict:
     return {"success": True, "requests": [_request_row(r) for r in rows]}
 
 
-async def mark_request_done(request_id: int, operator_login: str) -> dict:
+async def apply_new_point(row, point_code: str) -> dict:
+    """
+    «Готово» по заявке на НОВУЮ точку: точка получает код из CRM, попадает
+    в client_base и прикрепляется к агенту на выбранный день.
+    """
+    code = (point_code or "").strip()
+    agent = (row["agent"] or "").strip().upper()
+    name = (row["point_name"] or "").strip()
+    inn = "".join(ch for ch in str(row["inn"] or "") if ch.isdigit())
+    days = split_days(row["visit_day"] or "")
+    if not days:
+        return {"success": False, "message": "В заявке не указан день визита"}
+
+    try:
+        pool = await get_pool()
+        async with pool.acquire() as conn:
+            exists = await conn.fetchrow(
+                "SELECT point_name, inn FROM client_base WHERE point_code = $1 LIMIT 1",
+                code)
+            if exists is None:
+                await conn.execute(
+                    """
+                    INSERT INTO client_base (point_code, point_name, inn, status, type, is_top)
+                    VALUES ($1, $2, $3, 0, 'def', false)
+                    """,
+                    code, name, inn)
+            elif inn and exists["inn"] and str(exists["inn"]).strip() != inn:
+                # Код уже занят точкой с другим ИНН — почти наверняка опечатка
+                return {"success": False,
+                        "message": f"Код {code} уже есть в базе у другой точки: "
+                                   f"{exists['point_name']} (ИНН {exists['inn']}). "
+                                   "Проверьте код"}
+    except Exception as e:
+        return _db_error(e)
+
+    token = APPLYING.set(True)
+    try:
+        result = await attach(agent, code, name, ", ".join(days))
+        note = ""
+        if not result.get("success") and len(days) > 1:
+            # В заявке больше дней, чем разрешено на обычную точку, —
+            # прикрепляем на первый, остальные оператор видит в сообщении
+            result = await attach(agent, code, name, days[0])
+            note = (f" Прикреплена только на {days[0]}: на обычную точку — "
+                    "один день в неделю.")
+    finally:
+        APPLYING.reset(token)
+
+    if not result.get("success"):
+        # Точка остаётся в client_base (в CRM она уже заведена), но заявка
+        # вернётся в лист: оператор увидит причину
+        return result
+
+    try:
+        async with pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE operator_requests SET point_code = $2 WHERE id = $1",
+                row["id"], code)
+    except Exception:
+        logger.exception("Не удалось записать код точки в заявку %s", row["id"])
+    return {"success": True, "note": note}
+
+
+async def mark_request_done(request_id: int, operator_login: str,
+                            point_code: str = "") -> dict:
     """
     Отмечает заявку выполненной и уведомляет агента через бота.
 
@@ -2836,16 +2902,26 @@ async def mark_request_done(request_id: int, operator_login: str) -> dict:
     except (TypeError, ValueError):
         return {"success": False, "message": "Не указана заявка"}
 
+    point_code = (point_code or "").strip()
     try:
         pool = await get_pool()
         async with pool.acquire() as conn:
+            # Новая точка: без кода из CRM её нельзя ни внести в базу, ни
+            # прикрепить — поэтому код обязателен ДО закрытия заявки
+            kind = await conn.fetchval(
+                "SELECT kind FROM operator_requests WHERE id = $1 AND status = 'pending'",
+                request_id)
+            if kind == "add" and not point_code:
+                return {"success": False, "needCode": True,
+                        "message": "Введите код контрагента, который точка "
+                                   "получила в CRM"}
             row = await conn.fetchrow(
                 """
                 UPDATE operator_requests
                    SET status = 'done', done_at = now(), done_by = $2
                  WHERE id = $1 AND status = 'pending'
              RETURNING id, kind, agent, point_name, point_code, visit_day, tg_id,
-                       payload
+                       payload, inn
                 """,
                 request_id, (operator_login or "").strip().upper(),
             )
@@ -2862,8 +2938,11 @@ async def mark_request_done(request_id: int, operator_login: str) -> dict:
     # возвращаем в очередь, а оператору показываем причину: он может
     # отказать с пояснением.
     op = (json.loads(row["payload"]) if row["payload"] else {}).get("_op")
-    if op:
-        result = await apply_change(op)
+    note = ""
+    if op or row["kind"] == "add":
+        result = (await apply_new_point(row, point_code) if row["kind"] == "add"
+                  else await apply_change(op))
+        note = result.get("note", "")
         if not result.get("success"):
             try:
                 async with pool.acquire() as conn:
@@ -2883,8 +2962,15 @@ async def mark_request_done(request_id: int, operator_login: str) -> dict:
     # Об изменениях супервайзера агента уведомляют сами операции
     # (смена дня, передача), поэтому общее сообщение — только по заявкам агента
     if row["kind"] not in PANEL_KINDS:
+        row = dict(row)
+        if row["kind"] == "add":
+            row["point_code"] = point_code   # агенту в уведомлении — уже с кодом
         await _notify_agent_done(row)
 
+    if row["kind"] == "add":
+        return {"success": True, "id": row["id"],
+                "message": f"Точка {point_code} добавлена в базу и прикреплена "
+                           f"к {row['agent']}.{note}"}
     return {"success": True, "message": "Заявка перенесена в архив", "id": row["id"]}
 
 
@@ -3265,13 +3351,14 @@ async def panel_requests(token: str, search: str = "") -> dict:
     return result
 
 
-async def panel_request_done(token: str, request_id: int) -> dict:
+async def panel_request_done(token: str, request_id: int,
+                             point_code: str = "") -> dict:
     auth = await _check_token(token)
     if not auth.get("success"):
         return auth
     if not (auth["isOperator"] or auth["isAdmin"]):
         return {"success": False, "message": "Недостаточно прав"}
-    return await mark_request_done(request_id, auth["login"])
+    return await mark_request_done(request_id, auth["login"], point_code)
 
 
 async def panel_request_reject(token: str, request_id: int,

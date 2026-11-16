@@ -115,7 +115,8 @@ async def handle_api(request: web.Request) -> web.Response:
 
         elif action == "panel_request_done":
             result = await api.panel_request_done(
-                payload.get("token", ""), payload.get("id", 0))
+                payload.get("token", ""), payload.get("id", 0),
+                payload.get("pointCode", ""))
 
         elif action == "panel_request_reject":
             result = await api.panel_request_reject(

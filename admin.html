@@ -1749,7 +1749,7 @@ function requestCard(req, obrabotana) {
         ? (otkaz ? '<div class="reject-mark">✕ отказано</div>'
                  : '<div class="done-mark">✓ готово</div>')
         : `<div class="req-actions">
-             <button class="btn-done" data-done="${req.id}">✓ Готово</button>
+             <button class="btn-done" data-done="${req.id}" data-kind="${req.kind}">✓ Готово</button>
              <button class="btn-reject" data-reject="${req.id}">✕ Отказ</button>
            </div>`}
     </div>
@@ -1896,10 +1896,18 @@ document.getElementById("reject-send").addEventListener("click", async () => {
 
 async function markDone(btn) {
   const id = Number(btn.dataset.done);
+  // Новая точка: нужен код контрагента из CRM — с ним точка попадёт
+  // в базу и прикрепится к агенту
+  let pointCode = "";
+  if (btn.dataset.kind === "add") {
+    pointCode = (prompt("Код контрагента, который точка получила в CRM:") || "").trim();
+    if (!pointCode) return;
+    if (!confirm(`Добавить точку с кодом ${pointCode} в базу и прикрепить к агенту?`)) return;
+  }
   btn.disabled = true;
   btn.textContent = "...";
 
-  const r = await call("panel_request_done", { id: id }).catch(() => null);
+  const r = await call("panel_request_done", { id: id, pointCode: pointCode }).catch(() => null);
 
   if (!r || !r.success) {
     btn.disabled = false;
