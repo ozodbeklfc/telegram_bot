@@ -378,7 +378,7 @@
     padding: 3px 8px; border-radius: 20px; white-space: nowrap;
     background: var(--ice); color: var(--navy);
   }
-  .req-kind.add { background: #FFF2D9; color: #8A5A00; }
+  .req-kind.k-add { background: #FFF2D9; color: #8A5A00; }
   .req-when { color: var(--muted); font-size: 12px; margin-top: 3px; }
   .btn-done {
     background: var(--mint); color: #fff; border: none; border-radius: 9px;
@@ -406,6 +406,48 @@
   .req-fields div { display: flex; gap: 8px; padding: 2px 0; }
   .req-fields b { flex: 0 0 130px; color: var(--muted); font-weight: 600; }
   .req-fields span { min-width: 0; word-break: break-word; }
+
+  /* Копирование по нажатию: значение уходит в буфер, строка мигает
+     зелёным и остаётся с галочкой — видно, что уже перенесено в LOGO */
+  .cp { cursor: pointer; border-radius: 6px; transition: background .15s; }
+  .cp:hover { background: #EEF4FF; }
+  .req-fields div.cp { padding: 4px 6px; margin: 0 -6px; }
+  .cp.copied { background: #E3F7F2; }
+  .cp.done-copy::after { content: " ✓"; color: var(--mint); font-weight: 700; }
+
+  /* Блок для окна «Связи отчетов продаж»: одна кнопка — агент и день
+     через табуляцию, вставляется сразу в две колонки */
+  .logo-links {
+    margin-top: 9px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+  }
+  .logo-links .lbl { font-size: 11.5px; color: var(--muted); font-weight: 600; width: 100%; }
+  .logo-btn {
+    font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 13px;
+    background: #F2F5FA; border: 1px dashed #B9C6DD; color: var(--navy);
+    border-radius: 8px; padding: 7px 11px; cursor: pointer; white-space: pre;
+  }
+  .logo-btn:hover { background: #E6EEFB; }
+  .logo-btn.copied { background: #E3F7F2; border-color: var(--mint); }
+  .logo-btn.done-copy::after { content: "  ✓"; color: var(--mint); font-weight: 700; }
+
+  /* Фильтры листа */
+  .req-filters { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 8px; align-items: center; }
+  .req-filters button {
+    font-family: inherit; font-size: 12.5px; padding: 6px 11px; border-radius: 20px;
+    border: 1px solid var(--line); background: #fff; color: var(--text); cursor: pointer;
+  }
+  .req-filters button.on { background: var(--navy); color: #fff; border-color: var(--navy); }
+  .req-filters button .c { opacity: .65; margin-left: 4px; }
+  .req-filters select {
+    font-family: inherit; font-size: 12.5px; padding: 6px 8px; border-radius: 20px;
+    border: 1px solid var(--line); background: #fff; color: var(--text);
+  }
+
+  /* Несколько заявок по одной точке — одной группой */
+  .req-group {
+    border-left: 3px solid var(--ice); padding-left: 9px; margin: 14px 0 10px;
+  }
+  .req-group-head { font-size: 12px; color: var(--muted); font-weight: 600; margin-bottom: 6px; }
 
   /* ---------- календарь архива ---------- */
   .cal {
@@ -755,6 +797,7 @@
       </div>
     </div>
 
+    <div class="req-filters" id="req-filters"></div>
     <div id="req-list"></div>
   </div>
 </div>
@@ -1698,16 +1741,72 @@ function esc(s) {
     .replace(/"/g, "&quot;");
 }
 
-function requestFields(req) {
-  const rows = Object.entries(req.details || {});
+// Порядок полей — как в «Карте тек.счета» LOGO, сверху вниз:
+// Название, Адрес, Район, Округ, Область, Регион, Телефон, затем четыре
+// поля «Контакт»: Формат, Канал, Тип, Категория. Остальное — в конце
+const LOGO_ORDER = ["clientName", "address", "rayon", "okrug", "oblast", "region",
+                    "phone", "format", "channel", "type", "category",
+                    "inn", "geo", "deliveryCode", "comments"];
+
+function requestFields(req, open) {
+  const d = req.details || {};
+  const keys = Object.keys(d);
+  const rows = LOGO_ORDER.filter(k => k in d)
+    .concat(keys.filter(k => !LOGO_ORDER.includes(k)))
+    .map(k => [k, d[k]]);
   if (!rows.length) return "";
   return `
-    <details>
-      <summary>Все данные заявки</summary>
+    <details${open ? " open" : ""}>
+      <summary>Все данные заявки · нажмите на строку, чтобы скопировать</summary>
       <div class="req-fields">
-        ${rows.map(([k, v]) => `<div><b>${esc(FIELD_NAMES[k] || k)}</b><span>${esc(v)}</span></div>`).join("")}
+        ${rows.map(([k, v]) => `<div class="cp" data-copy="${esc(v)}"><b>${esc(FIELD_NAMES[k] || k)}</b><span>${esc(v)}</span></div>`).join("")}
       </div>
     </details>`;
+}
+
+// Кнопки для окна «Связи отчетов продаж»: агент и день через табуляцию —
+// вставка в LOGO заполняет сразу обе колонки. Несколько дней — одной кнопкой
+// несколькими строками
+function logoLinks(req) {
+  const links = req.logoLinks || [];
+  if (!links.length) return "";
+  const text = links.map(([a, d]) => a + "\t" + d).join("\n");
+  const view = links.map(([a, d]) => a + "   " + d).join("\n");
+  return `
+    <div class="logo-links">
+      <span class="lbl">Связи отчетов продаж — нажмите, чтобы скопировать:</span>
+      <button class="logo-btn" data-copy="${esc(text)}">${esc(view)}</button>
+    </div>`;
+}
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch (e) {
+    // Запасной путь для браузеров, где clipboard недоступен
+    const ta = document.createElement("textarea");
+    ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+    document.body.appendChild(ta); ta.select();
+    let ok = false;
+    try { ok = document.execCommand("copy"); } catch (e2) {}
+    ta.remove();
+    return ok;
+  }
+}
+
+function bindCopy(box) {
+  box.querySelectorAll("[data-copy]").forEach(el => {
+    el.addEventListener("click", async (e) => {
+      e.preventDefault();
+      if (!(await copyText(el.dataset.copy))) {
+        alert("Не удалось скопировать: " + el.dataset.copy);
+        return;
+      }
+      el.classList.add("copied", "done-copy");
+      setTimeout(() => el.classList.remove("copied"), 600);
+    });
+  });
 }
 
 // Ключи заявки приходят такими, какими их отправляет форма. Здесь
@@ -1729,11 +1828,11 @@ function requestCard(req, obrabotana) {
     <div class="req-top">
       <div class="grow">
         <div>
-          <span class="req-kind ${req.kind}">${esc(req.kindLabel)}</span>
+          <span class="req-kind k-${req.kind}">${esc(req.kindLabel)}</span>
         </div>
-        <div class="name" style="margin-top:7px;">${esc(req.pointName)}</div>
+        <div class="name cp" style="margin-top:7px;" data-copy="${esc(req.pointName)}">${esc(req.pointName)}</div>
         <div class="meta">
-          ${esc(req.agent)}${req.pointCode ? " · " + esc(req.pointCode) : ""}${req.inn ? " · ИНН " + esc(req.inn) : ""}
+          ${esc(req.agent)}${req.pointCode ? ` · <span class="cp" data-copy="${esc(req.pointCode)}">${esc(req.pointCode)}</span>` : ""}${req.inn ? ` · ИНН <span class="cp" data-copy="${esc(req.inn)}">${esc(req.inn)}</span>` : ""}
         </div>
         ${req.visitDay ? `<div class="meta">📅 ${esc(req.visitDay)}</div>` : ""}
         <div class="req-when">
@@ -1743,7 +1842,8 @@ function requestCard(req, obrabotana) {
         </div>
         ${otkaz && req.reason
           ? `<div class="req-reason">💬 ${esc(req.reason)}</div>` : ""}
-        ${requestFields(req)}
+        ${obrabotana ? "" : logoLinks(req)}
+        ${requestFields(req, !obrabotana && req.kind === "add")}
       </div>
       ${obrabotana
         ? (otkaz ? '<div class="reject-mark">✕ отказано</div>'
@@ -1756,16 +1856,67 @@ function requestCard(req, obrabotana) {
   </div>`;
 }
 
-function renderRequests(list) {
-  pendingCount = list.length;
+// Фильтры листа: вид заявки и бренд. Список уже загружен — фильтруем на месте
+let reqAll = [];
+let reqKind = "";
+let reqBrand = "";
+const KIND_ORDER = [["add", "Добавление"], ["attach", "Прикрепление"], ["days", "Смена дней"],
+                    ["transfer", "Передача"], ["unattach", "Открепление"]];
+
+function renderReqFilters() {
+  const box = document.getElementById("req-filters");
+  const cnt = {};
+  reqAll.filter(r => !reqBrand || (r.agent || "").slice(0, 2).toUpperCase() === reqBrand)
+        .forEach(r => { cnt[r.kind] = (cnt[r.kind] || 0) + 1; });
+  const brands = [...new Set(reqAll.map(r => (r.agent || "").slice(0, 2).toUpperCase()))].filter(Boolean).sort();
+  const total = Object.values(cnt).reduce((a, b) => a + b, 0);
+  box.innerHTML =
+    `<button data-k="" class="${reqKind ? "" : "on"}">Все<span class="c">${total}</span></button>` +
+    KIND_ORDER.filter(([k]) => cnt[k]).map(([k, t]) =>
+      `<button data-k="${k}" class="${reqKind === k ? "on" : ""}">${t}<span class="c">${cnt[k]}</span></button>`).join("") +
+    (brands.length > 1
+      ? `<select id="req-brand"><option value="">Все бренды</option>${brands.map(b =>
+          `<option value="${b}"${b === reqBrand ? " selected" : ""}>${b}</option>`).join("")}</select>`
+      : "");
+  box.querySelectorAll("button").forEach(b => b.addEventListener("click", () => {
+    reqKind = b.dataset.k; renderRequests(reqAll, true);
+  }));
+  const sel = document.getElementById("req-brand");
+  if (sel) sel.addEventListener("change", () => { reqBrand = sel.value; renderRequests(reqAll, true); });
+}
+
+// Старые заявки — сверху; заявки по одной точке (код или ИНН) — подряд
+// одной группой, чтобы карту в LOGO открывать один раз
+function groupRequests(list) {
+  const sorted = list.slice().sort((a, b) => (a.createdAt || "").localeCompare(b.createdAt || ""));
+  const key = r => r.pointCode || (r.inn ? "inn:" + r.inn : "id:" + r.id);
+  const groups = new Map();
+  sorted.forEach(r => {
+    const k = key(r);
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(r);
+  });
+  return [...groups.values()];
+}
+
+function renderRequests(list, keepFilters) {
+  if (!keepFilters) reqAll = list;
+  list = reqAll.filter(r => (!reqKind || r.kind === reqKind) &&
+    (!reqBrand || (r.agent || "").slice(0, 2).toUpperCase() === reqBrand));
+  renderReqFilters();
+  pendingCount = reqAll.length;
   renderNav("requests");
 
-  document.getElementById("req-sub").textContent = list.length
-    ? `${list.length} ${plural(list.length, "заявка ждёт", "заявки ждут", "заявок ждут")} обработки`
+  document.getElementById("req-sub").textContent = reqAll.length
+    ? `${reqAll.length} ${plural(reqAll.length, "заявка ждёт", "заявки ждут", "заявок ждут")} обработки`
     : "Всё обработано";
 
   const box = document.getElementById("req-list");
   if (!list.length) {
+    if (reqAll.length) {
+      box.innerHTML = '<div class="empty">По выбранному фильтру заявок нет.</div>';
+      return;
+    }
     const q = document.getElementById("req-search").value.trim();
     box.innerHTML = q
       ? `<div class="empty">По запросу «${esc(q)}» ничего не найдено.</div>`
@@ -1773,7 +1924,11 @@ function renderRequests(list) {
     return;
   }
 
-  box.innerHTML = list.map(req => requestCard(req, false)).join("");
+  box.innerHTML = groupRequests(list).map(g => g.length === 1
+    ? requestCard(g[0], false)
+    : `<div class="req-group"><div class="req-group-head">${esc(g[0].pointCode || "ИНН " + g[0].inn)} · ${g.length} ${plural(g.length, "заявка", "заявки", "заявок")} по этой точке</div>${g.map(r => requestCard(r, false)).join("")}</div>`
+  ).join("");
+  bindCopy(box);
 
   box.querySelectorAll("[data-done]").forEach(btn => {
     btn.addEventListener("click", () => markDone(btn));
@@ -1880,14 +2035,7 @@ document.getElementById("reject-send").addEventListener("click", async () => {
     const actions = card.querySelector(".req-actions");
     if (actions) actions.outerHTML = '<div class="reject-mark">✕ отказано</div>';
     setTimeout(() => {
-      card.remove();
-      pendingCount = Math.max(0, pendingCount - 1);
-      renderNav("requests");
-      const left = document.querySelectorAll("#req-list .req").length;
-      document.getElementById("req-sub").textContent = left
-        ? `${left} ${plural(left, "заявка ждёт", "заявки ждут", "заявок ждут")} обработки`
-        : "Всё обработано";
-      if (!left) openRequests();
+      dropRequest(id, card);
     }, 900);
   } else {
     openRequests();
@@ -1924,16 +2072,24 @@ async function markDone(btn) {
     card.classList.add("done");
     card.querySelector(".btn-done").outerHTML = '<div class="done-mark">✓ готово</div>';
     setTimeout(() => {
-      card.remove();
-      pendingCount = Math.max(0, pendingCount - 1);
-      renderNav("requests");
-      const left = document.querySelectorAll("#req-list .req").length;
-      document.getElementById("req-sub").textContent = left
-        ? `${left} ${plural(left, "заявка ждёт", "заявки ждут", "заявок ждут")} обработки`
-        : "Всё обработано";
-      if (!left) openRequests();
+      dropRequest(id, card);
     }, 900);
   }
+}
+
+// Обработанная заявка уходит из листа: из карточек, из группы и из счётчиков фильтров
+function dropRequest(id, card) {
+  const group = card.closest(".req-group");
+  card.remove();
+  if (group && !group.querySelector(".req")) group.remove();
+  reqAll = reqAll.filter(r => r.id !== id);
+  pendingCount = reqAll.length;
+  renderNav("requests");
+  renderReqFilters();
+  document.getElementById("req-sub").textContent = reqAll.length
+    ? `${reqAll.length} ${plural(reqAll.length, "заявка ждёт", "заявки ждут", "заявок ждут")} обработки`
+    : "Всё обработано";
+  if (!document.querySelectorAll("#req-list .req").length) renderRequests(reqAll, true);
 }
 
 let reqTimer = null;
@@ -2042,6 +2198,7 @@ function renderArchive(list) {
   box.innerHTML = list.length
     ? list.map(req => requestCard(req, true)).join("")
     : '<div class="empty">В этот день заявок не обрабатывали.<br>Выберите другой день в календаре.</div>';
+  bindCopy(box);
 }
 
 function renderPoints(points) {

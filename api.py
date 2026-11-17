@@ -2770,7 +2770,23 @@ async def remember_tg_id(login_value: str, tg_id: int) -> None:
         logger.exception("Не удалось запомнить tg_id агента %s", login_value)
 
 
+def _logo_links(kind: str, agent: str, visit_day: str, payload: dict) -> list:
+    """
+    Строки для окна «Связи отчетов продаж» в LOGO: [агент, день].
+    У передачи — новый агент, у смены дней — новые дни, у открепления — нечего.
+    """
+    if kind == "unattach":
+        return []
+    args = (payload.get("_op") or {}).get("args") or {}
+    who = (args.get("to_agent") if kind == "transfer" else agent) or agent or ""
+    days = args.get("days") if kind in ("days", "transfer") else None
+    if not days:
+        days = split_days(visit_day or "")
+    return [[who.strip().upper(), d] for d in days if d]
+
+
 def _request_row(r) -> dict:
+    payload = json.loads(r["payload"]) if r["payload"] else {}
     return {
         "id": r["id"],
         "kind": r["kind"],
@@ -2787,8 +2803,8 @@ def _request_row(r) -> dict:
         "doneBy": r["done_by"] or "",
         # Причина отказа. У проведённых заявок пусто
         "reason": (r["reason"] or "") if "reason" in r.keys() else "",
-        "details": {k: v for k, v in (json.loads(r["payload"]) if r["payload"] else {}).items()
-                    if k != "_op"},
+        "details": {k: v for k, v in payload.items() if k != "_op"},
+        "logoLinks": _logo_links(r["kind"], r["agent"] or "", r["visit_day"] or "", payload),
     }
 
 
