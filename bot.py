@@ -366,8 +366,10 @@ async def process_password(message: Message, state: FSMContext):
 async def process_inn(message: Message, state: FSMContext):
     inn_value = message.text.strip()
 
-    if not INN_REGEX.match(inn_value):
-        await message.answer("⚠️ ИНН должен содержать ровно 9 или 14 цифр. Попробуйте ещё раз:")
+    by_code = bool(api.CODE_RE.match(inn_value))
+    if not by_code and not INN_REGEX.match(inn_value):
+        await message.answer("⚠️ Введите ИНН (ровно 9 или 14 цифр) или код точки "
+                             "(например 120.01.104.0021). Попробуйте ещё раз:")
         return
 
     checking_msg = await message.answer("⏳ Ищем точку в базе...")
@@ -376,6 +378,14 @@ async def process_inn(message: Message, state: FSMContext):
     if not result.get("success"):
         await checking_msg.edit_text(f"❌ {result.get('message', 'Ошибка при поиске ИНН')}")
         return
+
+    if by_code and not result.get("exists"):
+        # Новую точку по коду не заводят: у неё ещё нет кода
+        await checking_msg.edit_text(
+            f"❌ {result.get('message')}\n\nПроверьте код или введите ИНН точки:")
+        return
+    if by_code:
+        inn_value = result.get("inn") or inn_value
 
     if result.get("exists"):
         points = result.get("points") or [{
@@ -704,18 +714,33 @@ async def add_geo(message: Message, state: FSMContext):
 
 @router.message(AddStates.waiting_geo)
 async def add_geo_invalid(message: Message, state: FSMContext):
+    # Геометку можно ввести и текстом — но только в правильном формате
+    geo_str, err = api.parse_geo(message.text or "")
+    if geo_str:
+        await state.update_data(geo=geo_str)
+        await state.set_state(AddStates.waiting_address)
+        await message.answer(
+            f"📍 Геометка принята: {geo_str}\n\n3️⃣ Введите фактический адрес доставки:",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+        return
     await message.answer(
-        "⚠️ Нужна именно геопозиция.\n\n"
-        "Нажмите 📎 (скрепка) рядом с полем ввода → «Геопозиция», передвиньте "
-        "булавку на нужную точку на карте и нажмите «Отправить геопозицию».",
+        f"⚠️ {err}.\n\n"
+        "Отправьте геопозицию: 📎 (скрепка) → «Геопозиция», или напишите "
+        "координаты в формате 39.759751, 64.457834",
     )
 
 
 @router.message(AddStates.waiting_address)
 async def add_address(message: Message, state: FSMContext):
-    await state.update_data(address=message.text.strip())
+    address = api.clean_address(message.text or "")
+    err = api.address_error(address)
+    if err:
+        await message.answer(f"⚠️ {err}:")
+        return
+    await state.update_data(address=address)
     await state.set_state(AddStates.waiting_phone)
-    await message.answer("4️⃣ Введите номер телефона (например: +998901234567):")
+    await message.answer(f"Адрес: {address}\n\n4️⃣ Введите номер телефона (например: +998901234567):")
 
 
 @router.message(AddStates.waiting_phone)

@@ -1997,35 +1997,100 @@ def normalize_name(name: str) -> str:
     return re.sub(r"\s+", " ", val).strip()
 
 
+# ----------------------------------------------------------------------
+# АДРЕС И ГЕОМЕТКА НОВОЙ ТОЧКИ
+#
+# Оператор переносит адрес в LOGO как есть, поэтому он приводится к виду
+# LOGO: заглавные буквы, без запятых, точек, кавычек и прочих знаков.
+# Остаются буквы, цифры, пробелы и «/» (номер дома «12/3» без неё станет
+# «123»). Апострофы узбекской латиницы убираются: G'ALABA -> GALABA.
+#
+# Геометка — «широта, долгота» с точкой в дробной части, как её отдаёт
+# телефон: 39.759751, 64.457834. Проверяется, что это Узбекистан и что
+# точность не хуже ~10 м (не меньше 5 знаков после точки).
+# ----------------------------------------------------------------------
+UZ_LAT = (37.0, 46.0)
+UZ_LON = (55.0, 74.0)
+GEO_RE = re.compile(r"^\s*(-?\d{1,3}\.\d+)\s*[,;\s]\s*(-?\d{1,3}\.\d+)\s*$")
+CODE_RE = re.compile(r"^\d+(\.\d+)+$")
+
+
+def clean_address(raw: str) -> str:
+    s = (raw or "").upper()
+    s = re.sub(r"[ʻʼ'`‘’´]", "", s)
+    s = re.sub(r"[^0-9A-ZА-ЯЁЎҚҒҲ/ ]+", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def address_error(addr: str, inn: str = "", phone: str = "") -> str:
+    """
+    Проверка смысла адреса (после clean_address). Агенты вписывали в адрес
+    телефон, ИНН или одно-два слова — такие адреса не проходят.
+    """
+    words = addr.split()
+    letters = sum(ch.isalpha() for ch in addr)
+    digits = sum(ch.isdigit() for ch in addr)
+    if any(len(w) >= 6 and w.isdigit() for w in words) or \
+            re.search(r"\d{6,}", addr.replace(" ", "")) and digits > letters:
+        return "В поле адреса — номер телефона или ИНН. Укажите адрес: улицу или махаллю и дом"
+    if len(addr) < 10 or letters < 6 or len([w for w in words if any(c.isalpha() for c in w)]) < 2:
+        return "Адрес слишком короткий. Укажите полностью: улицу или махаллю и номер дома"
+    return ""
+
+
+def parse_geo(raw: str):
+    """Возвращает (геометка "lat, lon", None) или (None, текст ошибки)."""
+    m = GEO_RE.match(raw or "")
+    if not m:
+        return None, ("Геометка должна быть в формате 39.759751, 64.457834 — "
+                      "широта, запятая, долгота, дробная часть через точку")
+    lat_s, lon_s = m.group(1), m.group(2)
+    lat, lon = float(lat_s), float(lon_s)
+    in_uz = lambda a, b: UZ_LAT[0] <= a <= UZ_LAT[1] and UZ_LON[0] <= b <= UZ_LON[1]
+    if not in_uz(lat, lon):
+        if in_uz(lon, lat):
+            return None, "Широта и долгота перепутаны местами: сначала широта (37–46), потом долгота (55–74)"
+        return None, "Эта точка не в Узбекистане. Проверьте геометку"
+    if min(len(lat_s.split(".")[1]), len(lon_s.split(".")[1])) < 5:
+        return None, "Геометка слишком неточная: нужно не меньше 5 знаков после точки"
+    return f"{lat:.6f}, {lon:.6f}", None
+
+
 async def check_inn(inn: str) -> dict:
     """
-    Ищет точки по ИНН.
+    Ищет точки по ИНН или по коду контрагента.
 
+    ИНН — 9 или 14 цифр. Код — цифры через точку (120.01.104.0021).
     Возвращает СПИСОК: у одной точки бывает несколько кодов контрагента
     с одним ИНН (KALINA, UNILEVER, NIVEA — разные категории поставки),
     и агент должен выбрать нужный код сам.
     """
-    inn = re.sub(r"[^0-9]", "", inn or "")
-    if not inn:
-        return {"success": False, "message": "Введите ИНН цифрами"}
+    query = (inn or "").strip()
+    by_code = bool(CODE_RE.match(query))
+    if not by_code:
+        query = re.sub(r"[^0-9]", "", query)
+        if not query:
+            return {"success": False, "message": "Введите ИНН цифрами или код точки"}
 
     try:
         pool = await get_pool()
         async with pool.acquire() as conn:
             rows = await conn.fetch(
-                """
-                SELECT point_code, point_name, status
+                f"""
+                SELECT point_code, point_name, status, inn
                   FROM client_base
-                 WHERE inn = $1
+                 WHERE {"point_code" if by_code else "inn"} = $1
                  ORDER BY point_code
                 """,
-                inn,
+                query,
             )
     except Exception as e:
         return _db_error(e)
 
     if not rows:
-        return {"success": True, "exists": False}
+        # По коду новую точку не заводят — у новой точки кода ещё нет
+        return {"success": True, "exists": False, "byCode": by_code,
+                "message": f"Точка с кодом {query} не найдена в базе" if by_code else ""}
 
     points = [
         {
@@ -2040,6 +2105,8 @@ async def check_inn(inn: str) -> dict:
     return {
         "success": True,
         "exists": True,
+        "byCode": by_code,
+        "inn": (rows[0]["inn"] or "") if by_code else query,
         "points": points,
         # Поля ниже — для случая с единственным кодом
         "pointCode": first["pointCode"],
@@ -2634,6 +2701,18 @@ async def add_tt(data: dict) -> dict:
     denied = await _require_agent(data.get("agent"))
     if denied:
         return denied
+
+    # Адрес и геометка проверяются здесь, а не только в форме: бот и сайт —
+    # два клиента, и любой может прислать что угодно
+    data = dict(data)
+    data["address"] = clean_address(data.get("address"))
+    err = address_error(data["address"])
+    if err:
+        return {"success": False, "message": err}
+    geo, err = parse_geo(data.get("geo"))
+    if err:
+        return {"success": False, "message": err}
+    data["geo"] = geo
 
     try:
         pool = await get_pool()

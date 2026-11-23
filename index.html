@@ -351,11 +351,11 @@
         </div>
 
         <h2>Проверка базы данных</h2>
-        <p class="subtitle">Введите ИНН (строго 9 или 14 цифр)</p>
+        <p class="subtitle">Введите ИНН (9 или 14 цифр) или код точки</p>
         
         <form id="inn-form" autocomplete="off">
             <div class="form-group">
-                <input type="text" id="checkInnInput" required placeholder="9 или 14 цифр" style="text-align: center; font-size: 16px;" autocomplete="off">
+                <input type="text" id="checkInnInput" required placeholder="ИНН или код: 120.01.104.0021" style="text-align: center; font-size: 16px;" autocomplete="off">
             </div>
             
             <div id="inn-status" class="status-message"></div>
@@ -575,7 +575,9 @@
             <div class="grid-2">
                 <div class="form-group">
                     <label for="address">Фактический адрес доставки*</label>
-                    <input type="text" id="address" required placeholder="МКР. 1, ДОМ 2" autocomplete="off">
+                    <input type="text" id="address" required placeholder="BUXORO SHAHRI SUVCHILAR 92UY" autocomplete="off"
+                           style="text-transform: uppercase;">
+                    <small style="color:var(--text-muted, #6B7688); font-size:12px;">Улица или махалля и дом. Не телефон и не ИНН</small>
                 </div>
                 <div class="form-group">
                     <label for="phone">Номер телефона*</label>
@@ -587,8 +589,9 @@
                 </div>
                 <div class="form-group">
                     <label for="geo">Геометка*</label>
-                    <input type="text" id="geo" required readonly placeholder="Нажмите кнопку ниже"
-                           style="background-color: #EEF1F6;" autocomplete="off">
+                    <input type="text" id="geo" required inputmode="decimal"
+                           placeholder="39.759751, 64.457834" autocomplete="off">
+                    <small style="color:var(--text-muted, #6B7688); font-size:12px;">Кнопкой ниже или вручную: широта, долгота</small>
                 </div>
             </div>
             <div style="display:flex; gap:10px; margin-bottom:10px;">
@@ -1915,10 +1918,13 @@
         const innValue = document.getElementById('checkInnInput').value.trim();
         const statusDiv = document.getElementById('inn-status');
         
+        // ИНН — 9 или 14 цифр; код точки — цифры через точку (120.01.104.0021)
         const innRegex = /^\d{9}$|^\d{14}$/;
-        if (!innRegex.test(innValue)) {
+        const codeRegex = /^\d+(\.\d+)+$/;
+        const byCode = codeRegex.test(innValue);
+        if (!byCode && !innRegex.test(innValue)) {
             statusDiv.className = 'status-message error';
-            statusDiv.textContent = "ИНН должен содержать ровно 9 или 14 цифр!";
+            statusDiv.textContent = "Введите ИНН (ровно 9 или 14 цифр) или код точки, например 120.01.104.0021";
             statusDiv.style.display = 'block';
             return;
         }
@@ -1939,16 +1945,23 @@
 
             const result = await response.json();
 
-            if (result.success) {
+            if (result.success && byCode && !result.exists) {
+                // По коду новую точку не заводят: у новой точки кода ещё нет
+                statusDiv.className = 'status-message error';
+                statusDiv.textContent = (result.message || "Точка с таким кодом не найдена") +
+                    ". Проверьте код или введите ИНН.";
+                statusDiv.style.display = 'block';
+            } else if (result.success) {
                 const points = result.points || [];
                 const active = points.filter(p => p.status !== 1);
+                const innFound = result.inn || innValue;
 
                 if (result.exists && !active.length) {
                     // Все коды этой точки пассивные
-                    showPassive(points[0].pointName, innValue);
+                    showPassive(points[0].pointName, innFound);
                 } else if (active.length > 1) {
                     // У одного ИНН несколько кодов контрагента — выбирает агент
-                    showPointPicker(innValue, active);
+                    showPointPicker(innFound, active);
                 } else if (result.exists) {
                     await goToAttach(active[0]);
                 } else {
@@ -2034,17 +2047,27 @@
             return;
         }
 
-        const addressValue = document.getElementById('address').value.trim();
-        if (addressValue.length < 5) {
-            alert("Адрес слишком короткий — укажите его полностью.");
-            document.getElementById('address').focus();
+        const addrField = document.getElementById('address');
+        addrField.value = cleanAddress(addrField.value);
+        const addrErr = addressError(addrField.value);
+        if (addrErr) {
+            alert(addrErr);
+            addrField.focus();
             return;
         }
 
-        if (!document.getElementById('geo').value.trim()) {
-            alert("Не указана геометка. Нажмите «Я на точке» или «Выбрать на карте».");
+        const geoField = document.getElementById('geo');
+        if (!geoField.value.trim()) {
+            alert("Не указана геометка. Нажмите «Я на точке», «Выбрать на карте» или введите координаты.");
             return;
         }
+        const geoCheck = parseGeo(geoField.value);
+        if (geoCheck.error) {
+            alert(geoCheck.error);
+            geoField.focus();
+            return;
+        }
+        geoField.value = geoCheck.value;
 
         const btn = document.getElementById('add-btn');
         btn.disabled = true;
@@ -2177,6 +2200,76 @@
         updateTabDot(0);
         showScreen('screen-auth');
     }
+
+    // ---------- АДРЕС: как в LOGO ----------
+    // Заглавные буквы, без запятых, точек, кавычек и прочих знаков. Остаются
+    // буквы, цифры, пробелы и «/» (дом «12/3»). Та же чистка — на сервере
+    function cleanAddress(raw, keepTail) {
+        let s = (raw || '').toUpperCase()
+            .replace(/[ʻʼ'`‘’´]/g, '')
+            .replace(/[^0-9A-ZА-ЯЁЎҚҒҲ/ ]+/g, ' ')
+            .replace(/\s+/g, ' ');
+        // Пока агент печатает, пробел в конце оставляем — иначе нельзя
+        // начать следующее слово
+        return keepTail ? s.replace(/^\s+/, '') : s.trim();
+    }
+
+    // Агенты вписывали в адрес телефон, ИНН или одно-два слова — не пропускаем
+    function addressError(addr) {
+        const words = addr.split(' ').filter(Boolean);
+        const letters = (addr.match(/[A-ZА-ЯЁЎҚҒҲ]/g) || []).length;
+        const digits = (addr.match(/\d/g) || []).length;
+        if (words.some(w => /^\d{6,}$/.test(w)) ||
+            (/\d{6,}/.test(addr.replace(/ /g, '')) && digits > letters))
+            return "В поле адреса — номер телефона или ИНН. Укажите адрес: улицу или махаллю и дом.";
+        if (addr.length < 10 || letters < 6 || words.filter(w => /[A-ZА-ЯЁЎҚҒҲ]/.test(w)).length < 2)
+            return "Адрес слишком короткий. Укажите полностью: улицу или махаллю и номер дома.";
+        return "";
+    }
+
+    (function () {
+        const field = document.getElementById('address');
+        field.addEventListener('input', function () {
+            const pos = this.selectionStart;
+            const before = this.value.length;
+            this.value = cleanAddress(this.value, true);
+            const p = Math.max(0, pos - (before - this.value.length));
+            try { this.setSelectionRange(p, p); } catch (e) {}
+        });
+        field.addEventListener('blur', function () { this.value = cleanAddress(this.value); });
+    })();
+
+    // ---------- ГЕОМЕТКА: ручной ввод ----------
+    // Формат как у телефона: «39.759751, 64.457834». Проверяется, что это
+    // Узбекистан и что точность не хуже ~10 м (5+ знаков после точки)
+    function parseGeo(raw) {
+        const m = (raw || '').match(/^\s*(-?\d{1,3}\.\d+)\s*[,;\s]\s*(-?\d{1,3}\.\d+)\s*$/);
+        if (!m) return { error: "Геометка должна быть в формате 39.759751, 64.457834 — широта, запятая, долгота, дробная часть через точку." };
+        const lat = parseFloat(m[1]), lon = parseFloat(m[2]);
+        const inUz = (a, b) => a >= 37 && a <= 46 && b >= 55 && b <= 74;
+        if (!inUz(lat, lon)) {
+            if (inUz(lon, lat)) return { error: "Широта и долгота перепутаны местами: сначала широта (37–46), потом долгота (55–74)." };
+            return { error: "Эта точка не в Узбекистане. Проверьте геометку." };
+        }
+        if (Math.min(m[1].split('.')[1].length, m[2].split('.')[1].length) < 5)
+            return { error: "Геометка слишком неточная: нужно не меньше 5 знаков после точки." };
+        return { value: lat.toFixed(6) + ', ' + lon.toFixed(6) };
+    }
+
+    document.getElementById('geo').addEventListener('blur', function () {
+        if (!this.value.trim()) return;
+        const status = document.getElementById('geo-status');
+        const r = parseGeo(this.value);
+        if (r.error) {
+            status.className = 'status-message error';
+            status.textContent = r.error;
+        } else {
+            this.value = r.value;
+            status.className = 'status-message success';
+            status.textContent = "Геометка принята.";
+        }
+        status.style.display = 'block';
+    });
 
     // ---------- ГЕОМЕТКА ----------
     document.getElementById('geo-btn').addEventListener('click', function() {
