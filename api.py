@@ -11,6 +11,7 @@
 """
 
 import asyncio
+import collections
 import contextvars
 import json
 import logging
@@ -2266,33 +2267,61 @@ async def agent_load(agent: str) -> dict:
     if not agent:
         return {"success": False, "message": "Не указан агент"}
 
+    applying = APPLYING.get()
     try:
         pool = await get_pool()
         async with pool.acquire() as conn:
-            points = await conn.fetchval(
-                f"""
-                SELECT count(DISTINCT {POINT_KEY})
-                  FROM attachments a
-             LEFT JOIN client_base c ON c.point_code = a.point_code
-                 WHERE upper(a.agent) = $1
-                """,
-                agent,
-            )
             rows = await conn.fetch(
                 f"""
-                SELECT a.visit_day, count(DISTINCT {POINT_KEY}) AS visits
+                SELECT DISTINCT {POINT_KEY} AS k, COALESCE(a.visit_day, '') AS d
                   FROM attachments a
              LEFT JOIN client_base c ON c.point_code = a.point_code
                  WHERE upper(a.agent) = $1
-                   AND a.visit_day IS NOT NULL AND a.visit_day <> ''
-                 GROUP BY a.visit_day
                 """,
                 agent,
             )
+            pending = [] if applying else await conn.fetch(
+                """
+                SELECT r.kind, r.agent, r.point_code, r.inn, r.visit_day, r.payload,
+                       NULLIF(c.inn, '') AS cb_inn
+                  FROM operator_requests r
+             LEFT JOIN LATERAL (SELECT inn FROM client_base
+                                 WHERE point_code = r.point_code LIMIT 1) c ON true
+                 WHERE r.status = 'pending'
+                """)
     except Exception as e:
         return _db_error(e)
 
-    day_load = {r["visit_day"].strip(): r["visits"] for r in rows if r["visit_day"]}
+    # Что уже стоит у агента: пары (точка, день). Точка — ИНН (см. POINT_KEY)
+    pairs = {(r["k"], r["d"].strip()) for r in rows}
+
+    # Заявки, которые ждут оператора, считаются так, как будто уже проведены,
+    # — пока по ним не отказали. Тогда при «Готово» лимит уже учтён, и
+    # оператор не получает «нет свободных дней». Считаются только ДОБАВЛЕНИЯ
+    # (прикрепление, новая точка, передача к агенту, новые дни); открепления
+    # и снятые дни освобождают место только после «Готово».
+    pending_n = 0
+    for r in pending:
+        payload = json.loads(r["payload"]) if r["payload"] else {}
+        op = payload.get("_op") or {}
+        a = op.get("args") or {}
+        fn = op.get("fn")
+        key = r["cb_inn"] or r["point_code"] or ""
+        days = []
+        if r["kind"] == "add" and (r["agent"] or "").strip().upper() == agent:
+            key, days = "".join(ch for ch in (r["inn"] or "") if ch.isdigit()), split_days(r["visit_day"] or "")
+        elif fn == "attach" and (a.get("agent") or "").strip().upper() == agent:
+            days = split_days(a.get("visit_day") or "")
+        elif fn == "transfer_point" and (a.get("to_agent") or "").strip().upper() == agent:
+            days = a.get("days") or []
+        elif fn == "set_visit_days" and (a.get("agent") or "").strip().upper() == agent:
+            days = a.get("days") or []
+        if key and days:
+            pending_n += 1
+            pairs |= {(key, d) for d in days}
+
+    points = len({k for k, _ in pairs})
+    day_load = dict(collections.Counter(d for _, d in pairs if d))
     used = sum(day_load.values())
     bazar = await is_bazar(agent)
 
@@ -2302,9 +2331,11 @@ async def agent_load(agent: str) -> dict:
         "isBazar": bazar,
         "workDays": await free_work_days(agent),
         "pointCount": points or 0,
+        "pendingRequests": pending_n,
         "dayLoad": day_load,
-        # У базарщика дневной нормы визитов нет
-        "fullDays": [] if bazar else sorted(
+        # У базарщика дневной нормы визитов нет. При «Готово» (APPLYING)
+        # лимит не проверяется: он уже учтён, когда заявку принимали
+        "fullDays": [] if bazar or applying else sorted(
             d for d, n in day_load.items() if n >= MAX_VISITS_PER_DAY),
         "weekVisits": used,
         # У базарщика недельная норма — 180 точек (pointCount), не визитов
@@ -2461,7 +2492,7 @@ async def check_attach_allowed(point_code: str, agent: str,
 
     # Базарщик: новая точка сверх 180 не прикрепляется (старый перебор
     # не трогаем — останавливается только новое прикрепление)
-    if bazar and not my_days and load["pointCount"] >= BAZAR_MAX_POINTS:
+    if bazar and not my_days and not APPLYING.get() and load["pointCount"] >= BAZAR_MAX_POINTS:
         return answer(False, "points_limit")
 
     remaining = max_days_here - len(my_days)
