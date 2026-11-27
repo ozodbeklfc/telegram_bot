@@ -407,6 +407,13 @@
   .req-fields b { flex: 0 0 130px; color: var(--muted); font-weight: 600; }
   .req-fields span { min-width: 0; word-break: break-word; }
 
+  /* Изменения, которые ждут оператора: уже учтены в нагрузке агента */
+  .pend {
+    display: inline-block; margin-top: 6px; font-size: 12px; font-weight: 600;
+    color: #8A5A00; background: #FFF2D9; border-radius: 8px; padding: 3px 9px;
+  }
+  .card.incoming { border-style: dashed; background: #FFFCF4; cursor: default; }
+
   /* Копирование по нажатию: значение уходит в буфер, строка мигает
      зелёным и остаётся с галочкой — видно, что уже перенесено в LOGO */
   .cp { cursor: pointer; border-radius: 6px; transition: background .15s; }
@@ -2229,9 +2236,10 @@ function renderPoints(points) {
             ? `${p.dayCount} ${plural(p.dayCount, "день", "дня", "дней")} вместо одного`
             : `${p.dayCount} ${plural(p.dayCount, "день", "дня", "дней")} вместо ${maxHere}`)
         : "два агента одного бренда");
+    // Входящая точка ещё не в базе (ждёт оператора) — разбирать её нечего
+    const open = p.incoming ? "" : `data-point="${p.pointCode}" role="button" tabindex="0"`;
     return `
-    <div class="card ${bad ? "problem" : ""}"
-         data-point="${p.pointCode}" role="button" tabindex="0">
+    <div class="card ${bad ? "problem" : ""} ${p.incoming ? "incoming" : ""}" ${open}>
       <div class="grow">
         ${bad ? `<div class="problem-title">⚠ ${labels.join(" · ")}</div>` : ""}
         <div class="name">${p.pointName}
@@ -2240,9 +2248,10 @@ function renderPoints(points) {
           ${p.type === "chain" ? '<span class="badge chain">сетевая</span>' : ""}
         </div>
         <div class="meta">${p.pointCode}${p.inn ? " · ИНН " + p.inn : ""}</div>
+        ${p.pending ? `<div class="pend">⏳ Ждёт оператора: ${esc(p.pending)}</div>` : ""}
         ${dayStrip(p.days)}
       </div>
-      <div class="chev">›</div>
+      ${p.incoming ? "" : '<div class="chev">›</div>'}
     </div>`;
   }).join("");
 

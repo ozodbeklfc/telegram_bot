@@ -651,8 +651,27 @@ async def agent_points(agent: str, brand: str = "", search: str = "") -> dict:
             "problems": problems,
         })
 
-    # Проблемные — вверх списка, внутри группы по алфавиту
-    points.sort(key=lambda p: (not p["problems"], p["pointName"]))
+    # Изменения, которые ждут оператора: супервайзер видит их сразу — на
+    # своей точке пометкой, а входящие точки (прикрепление, новая ТТ,
+    # передача этому агенту) — отдельными карточками сверху
+    pend = await pending_for_agent(agent)
+    by_code = {p["pointCode"]: p for p in points}
+    incoming = []
+    for q in pend:
+        if q["pointCode"] in by_code and not q["incoming"]:
+            by_code[q["pointCode"]]["pending"] = q["label"]
+        elif q["incoming"] and q["pointCode"] not in by_code:
+            incoming.append({
+                "pointCode": q["pointCode"] or "новая ТТ",
+                "pointName": q["pointName"] or "—", "inn": q["inn"], "status": 0,
+                "type": "def", "isTop": False, "days": q["days"],
+                "dayCount": len(split_days(q["days"])), "maxDaysHere": 1,
+                "problems": [], "pending": q["label"], "incoming": True,
+            })
+
+    # Сверху — то, что ждёт оператора, потом проблемные, внутри по алфавиту
+    points.sort(key=lambda p: (not p.get("pending"), not p["problems"], p["pointName"]))
+    points = incoming + points
 
     # Нагрузка считается по ВСЕЙ базе агента, а не по показанному списку:
     # при поиске в списке остаётся пара точек, а лимит всё равно про все
@@ -663,6 +682,7 @@ async def agent_points(agent: str, brand: str = "", search: str = "") -> dict:
         "agent": agent,
         "points": points,
         "problemCount": sum(1 for p in points if p["problems"]),
+        "pendingCount": len(pend),
         # Правила и факт для шапки панели
         "pointCount": load.get("pointCount", 0),
         "dayLoad": load.get("dayLoad", {}),
@@ -676,6 +696,53 @@ async def agent_points(agent: str, brand: str = "", search: str = "") -> dict:
         "maxDays": MAX_VISIT_DAYS,
         "maxDaysRegular": MAX_VISIT_DAYS_REGULAR,
     }
+
+
+async def pending_for_agent(agent: str) -> list:
+    """Заявки, которые ждут оператора и касаются этого агента — для панели."""
+    agent = (agent or "").strip().upper()
+    try:
+        pool = await get_pool()
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT kind, agent, point_code, point_name, inn, visit_day, payload
+                  FROM operator_requests
+                 WHERE status = 'pending'
+                   AND (upper(agent) = $1
+                        OR upper(payload->'_op'->'args'->>'to_agent') = $1)
+                 ORDER BY created_at, id
+                """, agent)
+    except Exception:
+        logger.exception("Не удалось получить заявки агента %s", agent)
+        return []
+    out = []
+    for r in rows:
+        payload = json.loads(r["payload"]) if r["payload"] else {}
+        a = (payload.get("_op") or {}).get("args") or {}
+        fn = (payload.get("_op") or {}).get("fn")
+        days = r["visit_day"] or ""
+        incoming = False
+        if r["kind"] == "add":
+            label, incoming = f"новая ТТ на {days}", True
+        elif fn == "attach":
+            label, incoming = f"прикрепление на {days}", True
+        elif fn == "transfer_point" and (a.get("to_agent") or "").upper() == agent:
+            label, incoming = f"передаётся от {(r['agent'] or '').upper()} на {days}", True
+        elif fn == "transfer_point":
+            label = f"передаётся агенту {(a.get('to_agent') or '').upper()}"
+        elif fn == "set_visit_days":
+            label = f"дни: {payload.get('Было', '')} → {payload.get('Станет', '')}"
+        elif fn == "unattach_days":
+            label = f"снять дни: {', '.join(a.get('days') or [])}"
+        elif fn == "unattach_agent":
+            label = "открепление агента"
+        else:
+            continue
+        out.append({"pointCode": r["point_code"] or "", "pointName": r["point_name"] or "",
+                    "inn": r["inn"] or "", "days": days, "label": label,
+                    "incoming": incoming})
+    return out
 
 
 async def point_details(point_code: str, agent: str = "") -> dict:
@@ -2288,6 +2355,7 @@ async def agent_load(agent: str) -> dict:
              LEFT JOIN LATERAL (SELECT inn FROM client_base
                                  WHERE point_code = r.point_code LIMIT 1) c ON true
                  WHERE r.status = 'pending'
+                 ORDER BY r.created_at, r.id
                 """)
     except Exception as e:
         return _db_error(e)
@@ -2296,29 +2364,45 @@ async def agent_load(agent: str) -> dict:
     pairs = {(r["k"], r["d"].strip()) for r in rows}
 
     # Заявки, которые ждут оператора, считаются так, как будто уже проведены,
-    # — пока по ним не отказали. Тогда при «Готово» лимит уже учтён, и
-    # оператор не получает «нет свободных дней». Считаются только ДОБАВЛЕНИЯ
-    # (прикрепление, новая точка, передача к агенту, новые дни); открепления
-    # и снятые дни освобождают место только после «Готово».
+    # — пока по ним не отказали. Тогда агент сразу видит место, которое
+    # освободил супервайзер (открепление, передача, смена дней), и может
+    # прикрепить новую точку, не дожидаясь «Готово». А при «Готово» лимит
+    # уже учтён, и оператор не получает «нет свободных дней».
+    # Заявки применяются по порядку поступления, как их будет проводить оператор.
     pending_n = 0
+    up = lambda x: (x or "").strip().upper()
     for r in pending:
         payload = json.loads(r["payload"]) if r["payload"] else {}
         op = payload.get("_op") or {}
         a = op.get("args") or {}
         fn = op.get("fn")
         key = r["cb_inn"] or r["point_code"] or ""
-        days = []
-        if r["kind"] == "add" and (r["agent"] or "").strip().upper() == agent:
-            key, days = "".join(ch for ch in (r["inn"] or "") if ch.isdigit()), split_days(r["visit_day"] or "")
-        elif fn == "attach" and (a.get("agent") or "").strip().upper() == agent:
-            days = split_days(a.get("visit_day") or "")
-        elif fn == "transfer_point" and (a.get("to_agent") or "").strip().upper() == agent:
-            days = a.get("days") or []
-        elif fn == "set_visit_days" and (a.get("agent") or "").strip().upper() == agent:
-            days = a.get("days") or []
-        if key and days:
-            pending_n += 1
-            pairs |= {(key, d) for d in days}
+        add_days, drop_days, drop_all = [], [], False
+        if r["kind"] == "add" and up(r["agent"]) == agent:
+            key = "".join(ch for ch in (r["inn"] or "") if ch.isdigit())
+            add_days = split_days(r["visit_day"] or "")
+        elif fn == "attach" and up(a.get("agent")) == agent:
+            add_days = split_days(a.get("visit_day") or "")
+        elif fn == "transfer_point" and up(a.get("to_agent")) == agent:
+            add_days = a.get("days") or []
+        elif fn == "transfer_point" and up(a.get("from_agent")) == agent:
+            drop_all = True
+        elif fn == "set_visit_days" and up(a.get("agent")) == agent:
+            drop_all, add_days = True, a.get("days") or []
+        elif fn == "unattach_agent" and up(a.get("agent")) == agent:
+            drop_all = True
+        elif fn == "unattach_days" and up(a.get("agent")) == agent:
+            drop_days = a.get("days") or []
+        else:
+            continue
+        if not key:
+            continue
+        pending_n += 1
+        if drop_all:
+            pairs = {(k, d) for k, d in pairs if k != key}
+        if drop_days:
+            pairs -= {(key, d) for d in drop_days}
+        pairs |= {(key, d) for d in add_days}
 
     points = len({k for k, _ in pairs})
     day_load = dict(collections.Counter(d for _, d in pairs if d))
@@ -3092,6 +3176,8 @@ async def mark_request_done(request_id: int, operator_login: str,
         if row["kind"] == "add":
             row["point_code"] = point_code   # агенту в уведомлении — уже с кодом
         await _notify_agent_done(row)
+    else:
+        await _notify_supervisor(row, done=True)
 
     if row["kind"] == "add":
         return {"success": True, "id": row["id"],
@@ -3193,6 +3279,8 @@ async def reject_request(request_id: int, operator_login: str,
 
     if row["kind"] not in PANEL_KINDS:
         await _notify_agent_rejected(row, snyato)
+    else:
+        await _notify_supervisor(row, done=False, reason=reason)
 
     hvost = (f" Точка снята с {row['agent']}." if snyato
              else " В базу изменение не вносилось."
@@ -3201,6 +3289,53 @@ async def reject_request(request_id: int, operator_login: str,
              if row["kind"] == "attach" else "")
     return {"success": True, "id": row["id"], "removed": snyato,
             "message": f"Отказано.{hvost}"}
+
+
+async def _notify_supervisor(row, done: bool, reason: str = "") -> None:
+    """
+    Супервайзеру — итог его заявки (смена дней, передача, открепление):
+    «Готово» или «Отказ» с причиной. Кто отправил — в payload заявки.
+    Сообщение дойдёт, если супервайзер хоть раз входил в Telegram-бота.
+    """
+    payload = json.loads(row["payload"]) if row["payload"] else {}
+    args = (payload.get("_op") or {}).get("args") or {}
+    sup = (args.get("by") or payload.get("Кто изменил") or "").strip().upper()
+    if not sup:
+        return
+    try:
+        pool = await get_pool()
+        async with pool.acquire() as conn:
+            tg_id = await conn.fetchval(
+                "SELECT tg_id FROM users WHERE upper(login) = $1", sup)
+    except Exception:
+        logger.exception("Не удалось найти Telegram супервайзера %s", sup)
+        return
+    if not tg_id:
+        logger.info("У супервайзера %s нет Telegram — итог заявки не отправлен", sup)
+        return
+
+    kind = row["kind"]
+    agent = (row["agent"] or "").upper()
+    if kind == "days":
+        what = (f"📅 Смена дней · {agent}\n"
+                f"Было: {payload.get('Было', '—')}\nСтало: {payload.get('Станет', '—')}")
+    elif kind == "transfer":
+        what = (f"🔄 Передача точки · {agent} → {(args.get('to_agent') or '').upper()}\n"
+                f"Дни у нового агента: {', '.join(args.get('days') or []) or '—'}")
+    else:
+        snyat = ", ".join(args.get("days") or [])
+        what = (f"➖ Открепление · {agent}\n"
+                + (f"Снять дни: {snyat}" if snyat else "Снять агента с точки полностью"))
+
+    text = (
+        ("✅ ВАША ЗАЯВКА ВЫПОЛНЕНА\n\n" if done else "❌ ВАША ЗАЯВКА ОТКЛОНЕНА\n\n")
+        + what + "\n"
+        + f"🏪 {row['point_name'] or '—'}\n"
+        + (f"🔢 Код: {row['point_code']}\n" if row["point_code"] else "")
+        + ("\nОператор провёл изменение — оно уже в базе." if done
+           else f"\n💬 Причина: {reason}\n\nВ базе ничего не изменилось.")
+    )
+    await notify.notify_user(tg_id, text)
 
 
 async def _notify_agent_rejected(row, snyato: int) -> None:
