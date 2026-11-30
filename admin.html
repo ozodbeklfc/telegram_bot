@@ -444,6 +444,10 @@
     border: 1px solid var(--line); background: #fff; color: var(--text); cursor: pointer;
   }
   .req-filters button.on { background: var(--navy); color: #fff; border-color: var(--navy); }
+  .req-filters button.bulk {
+    margin-left: auto; background: var(--mint); color: #fff; border-color: var(--mint); font-weight: 700;
+  }
+  .req-filters button.bulk:disabled { opacity: .7; }
   .req-filters button .c { opacity: .65; margin-left: 4px; }
   .req-filters select {
     font-family: inherit; font-size: 12.5px; padding: 6px 8px; border-radius: 20px;
@@ -1885,7 +1889,16 @@ function renderReqFilters() {
       ? `<select id="req-brand"><option value="">Все бренды</option>${brands.map(b =>
           `<option value="${b}"${b === reqBrand ? " selected" : ""}>${b}</option>`).join("")}</select>`
       : "");
-  box.querySelectorAll("button").forEach(b => b.addEventListener("click", () => {
+  // «Провести все»: для выбранного вида заявок (кроме новых ТТ — им нужен
+  // код из CRM). Каждая проводится как обычное «Готово»: изменение
+  // применяется в базе, агент и супервайзер получают уведомления
+  const shown = reqShown();
+  if (reqKind && reqKind !== "add" && shown.length > 1) {
+    box.insertAdjacentHTML("beforeend",
+      `<button id="req-bulk" class="bulk">✓ Провести все ${shown.length}</button>`);
+    document.getElementById("req-bulk").addEventListener("click", () => bulkDone(shown));
+  }
+  box.querySelectorAll("button[data-k]").forEach(b => b.addEventListener("click", () => {
     reqKind = b.dataset.k; renderRequests(reqAll, true);
   }));
   const sel = document.getElementById("req-brand");
@@ -1906,10 +1919,33 @@ function groupRequests(list) {
   return [...groups.values()];
 }
 
+function reqShown() {
+  return reqAll.filter(r => (!reqKind || r.kind === reqKind) &&
+    (!reqBrand || (r.agent || "").slice(0, 2).toUpperCase() === reqBrand));
+}
+
+async function bulkDone(list) {
+  const kindName = (KIND_ORDER.find(k => k[0] === reqKind) || ["", "заявок"])[1].toLowerCase();
+  const agents = [...new Set(list.map(r => r.agent))].join(", ");
+  if (!confirm(`Провести все ${list.length} (${kindName}, ${agents})?\n\n` +
+               "Каждая будет применена в базе, как по кнопке «Готово».")) return;
+  const btn = document.getElementById("req-bulk");
+  let ok = 0;
+  const fails = [];
+  for (let i = 0; i < list.length; i++) {
+    if (btn) { btn.disabled = true; btn.textContent = `Провожу ${i + 1} из ${list.length}...`; }
+    const r = await call("panel_request_done", { id: list[i].id }).catch(() => null);
+    if (r && r.success) ok++;
+    else fails.push(`${list[i].pointName || list[i].pointCode}: ${(r && r.message) || "нет связи"}`);
+  }
+  alert(`Проведено: ${ok} из ${list.length}.` +
+        (fails.length ? `\n\nНе прошли (остались в листе):\n${fails.slice(0, 15).join("\n")}` : ""));
+  openRequests(document.getElementById("req-search").value.trim());
+}
+
 function renderRequests(list, keepFilters) {
   if (!keepFilters) reqAll = list;
-  list = reqAll.filter(r => (!reqKind || r.kind === reqKind) &&
-    (!reqBrand || (r.agent || "").slice(0, 2).toUpperCase() === reqBrand));
+  list = reqShown();
   renderReqFilters();
   pendingCount = reqAll.length;
   renderNav("requests");
