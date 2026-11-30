@@ -279,6 +279,11 @@
         .state.pending { background: #FFF2D9; color: #8A5A00; }
         .state.done    { background: #E6F7F4; color: #0A7A6B; }
         .state.rejected { background: #FBEAE8; color: #B3261E; }
+        .btn-edit-req {
+            margin-top: 10px; padding: 9px 14px; border-radius: 10px; border: none;
+            background: var(--navy); color: #fff; font-weight: 700;
+            font-size: 14px; font-family: inherit; cursor: pointer;
+        }
         .item-reason { margin-top: 6px; padding: 7px 9px; border-radius: 7px; background: #FBEAE8;
                        color: #8C1D18; font-size: 13px; line-height: 1.35; word-break: break-word; }
 
@@ -563,6 +568,7 @@
         <button type="button" class="btn-back" onclick="showScreen('screen-inn-check')">← Назад к ИНН</button>
         <h2>Регистрация новой ТТ</h2>
         <p class="subtitle">Точка с таким ИНН не найдена. Заполните данные.</p>
+        <div id="edit-note" class="status-message error" style="display:none;"></div>
         <div id="add-note" class="status-message" style="display:none; background:#fff3cd; color:#856404;"></div>
 
         <form id="tt-form" autocomplete="off">
@@ -1625,6 +1631,7 @@
         }
 
         const list = r.requests || [];
+        myRequests = list;
         updateTabDot(r.pendingCount || 0);
 
         document.getElementById('req-sub').textContent = list.length
@@ -1662,6 +1669,12 @@
                         </div>
                         ${rejected && req.reason
                             ? `<div class="item-reason">💬 ${esc(req.reason)}</div>` : ''}
+                        ${rejected && req.kind === 'add' && !req.resubmitted
+                            ? `<button type="button" class="btn-edit-req" data-edit="${req.id}">✏️ Исправить и отправить</button>` : ''}
+                        ${rejected && req.kind === 'attach' && !req.resubmitted
+                            ? `<button type="button" class="btn-edit-req" data-retry="${esc(req.pointCode || req.inn)}">🔁 Прикрепить заново</button>` : ''}
+                        ${rejected && req.resubmitted
+                            ? `<div class="item-meta">✏️ Исправлено и отправлено заново</div>` : ''}
                     </div>
                     <span class="state ${cls}">
                         ${rejected ? '✕ отказано' : done ? '✓ готово' : 'в обработке'}
@@ -1669,6 +1682,51 @@
                 </div>
             </div>`;
         }).join('');
+    }
+
+    // ---------- ИСПРАВЛЕНИЕ ОТКЛОНЁННОЙ ЗАЯВКИ ----------
+    // Форма открывается уже заполненной данными отклонённой заявки: агент
+    // правит только то, что указал оператор, и отправляет заново
+    let myRequests = [];
+    let editingFrom = 0;
+
+    document.getElementById('req-list').addEventListener('click', async function (e) {
+        const edit = e.target.closest('[data-edit]');
+        const retry = e.target.closest('[data-retry]');
+        if (edit) {
+            const req = myRequests.find(x => String(x.id) === edit.dataset.edit);
+            if (req) await openEditRequest(req);
+        } else if (retry) {
+            openTab('search');
+            document.getElementById('checkInnInput').value = retry.dataset.retry;
+            document.getElementById('inn-btn').click();
+        }
+    });
+
+    async function openEditRequest(req) {
+        const d = req.details || {};
+        const form = document.getElementById('tt-form');
+        form.reset();
+        await prepareAddForm();
+        const set = (id, v) => { const el = document.getElementById(id); if (el && v != null) el.value = v; };
+        ['clientName', 'geo', 'address', 'phone', 'region', 'oblast', 'okrug', 'rayon', 'comments']
+            .forEach(k => set(k, d[k]));
+        set('inn', d.inn || req.inn);
+        refreshDeliveryCodes();
+        ['format', 'channel', 'type', 'category', 'deliveryCode'].forEach(k => set(k, d[k]));
+        const days = (req.visitDay || '').split(',').map(x => x.trim()).filter(Boolean);
+        days.forEach((day, i) => {
+            set('visitDay' + (i + 1), day);
+            const g = document.getElementById('visitDay' + (i + 1) + '-group');
+            if (g) g.style.display = '';
+        });
+        editingFrom = req.id;
+        const note = document.getElementById('edit-note');
+        note.innerHTML = '✏️ Исправление отклонённой заявки.<br>💬 Причина отказа: <b>' +
+                         esc(req.reason || '—') + '</b>';
+        note.style.display = 'block';
+        showScreen('screen-add');
+        window.scrollTo(0, 0);
     }
 
     function updateTabDot(n) {
@@ -1965,6 +2023,8 @@
                 } else if (result.exists) {
                     await goToAttach(active[0]);
                 } else {
+                    editingFrom = 0;
+                    document.getElementById('edit-note').style.display = 'none';
                     document.getElementById('inn').value = innValue;
                     await prepareAddForm();
                     showScreen('screen-add');
@@ -2098,6 +2158,7 @@
             deliveryCode: document.getElementById('deliveryCode').value,
             visitDay: addVisitDays.join(', '),
             comments: document.getElementById('comments').value,
+            resubmitOf: editingFrom || undefined,
             tgId: TG_ID
         };
 
@@ -2112,6 +2173,8 @@
             if (result.success) {
                 alert(result.message || "Торговая точка добавлена!");
                 this.reset();
+                editingFrom = 0;
+                document.getElementById('edit-note').style.display = 'none';
                 document.getElementById('visitDay2-group').style.display = 'none';
                 document.getElementById('visitDay3-group').style.display = 'none';
                 document.getElementById('agentLogin').value = currentUser;

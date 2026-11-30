@@ -2820,6 +2820,28 @@ async def add_tt(data: dict) -> dict:
     # Адрес и геометка проверяются здесь, а не только в форме: бот и сайт —
     # два клиента, и любой может прислать что угодно
     data = dict(data)
+
+    # Исправление отклонённой заявки: проверяем, что она этого агента и
+    # действительно отклонена, — оператор увидит, после какого отказа
+    resubmit_of = int(data.get("resubmitOf") or 0)
+    old_reason = ""
+    if resubmit_of:
+        try:
+            pool = await get_pool()
+            async with pool.acquire() as conn:
+                old = await conn.fetchrow(
+                    "SELECT agent, status, reason, payload FROM operator_requests WHERE id = $1",
+                    resubmit_of)
+        except Exception as e:
+            return _db_error(e)
+        old_payload = json.loads(old["payload"]) if old and old["payload"] else {}
+        if (old is None or (old["agent"] or "").upper() != (data.get("agent") or "").strip().upper()
+                or old["status"] != "rejected"):
+            return {"success": False, "message": "Эту заявку нельзя исправить — обновите «Мои заявки»"}
+        if old_payload.get("_resubmitted"):
+            return {"success": False, "message": "Эта заявка уже исправлена и отправлена заново"}
+        old_reason = old["reason"] or ""
+
     data["address"] = clean_address(data.get("address"))
     err = address_error(data["address"])
     if err:
@@ -2874,12 +2896,22 @@ async def add_tt(data: dict) -> dict:
         "visitDay": data.get("visitDay"),
         "tgId": data.get("tgId"),
         "source": data.get("source"),
-        "payload": data,
+        "payload": ({**data, "Исправлено после отказа": old_reason} if resubmit_of else data),
     })
 
+    if resubmit_of:
+        try:
+            async with pool.acquire() as conn:
+                await conn.execute(
+                    "UPDATE operator_requests SET payload = COALESCE(payload, '{}'::jsonb) "
+                    "|| '{\"_resubmitted\": true}'::jsonb WHERE id = $1", resubmit_of)
+        except Exception:
+            logger.exception("Не удалось пометить заявку %s исправленной", resubmit_of)
+
     return {"success": True,
-            "message": "Заявка на новую точку отправлена оператору. Точка появится "
-                       "у вас после того, как оператор заведёт её в системе."}
+            "message": ("Исправленная заявка отправлена оператору." if resubmit_of else
+                        "Заявка на новую точку отправлена оператору. Точка появится "
+                        "у вас после того, как оператор заведёт её в системе.")}
 
 
 # ======================================================================
@@ -2893,7 +2925,7 @@ async def add_tt(data: dict) -> dict:
 # Поля, которые в карточке заявки показывать не нужно: агент и дни визита
 # выведены отдельными строками, а служебные ключи запроса оператору
 # ни о чём не говорят
-PAYLOAD_SKIP = {"action", "token", "agent", "tgId", "source", "kind", "visitDay"}
+PAYLOAD_SKIP = {"action", "token", "agent", "tgId", "source", "kind", "visitDay", "resubmitOf"}
 
 
 async def create_request(data: dict) -> dict:
@@ -2997,7 +3029,10 @@ def _request_row(r) -> dict:
         "doneBy": r["done_by"] or "",
         # Причина отказа. У проведённых заявок пусто
         "reason": (r["reason"] or "") if "reason" in r.keys() else "",
-        "details": {k: v for k, v in payload.items() if k != "_op"},
+        "details": {k: v for k, v in payload.items() if not k.startswith("_")},
+        # Отклонённую заявку агент исправил и отправил заново — кнопку
+        # «Исправить» больше не показываем
+        "resubmitted": bool(payload.get("_resubmitted")),
         "logoLinks": _logo_links(r["kind"], r["agent"] or "", r["visit_day"] or "", payload),
     }
 
@@ -3368,8 +3403,11 @@ async def _notify_agent_rejected(row, snyato: int) -> None:
         + f"\n💬 Причина: {row['reason']}\n"
         + ("\nТочка снята с вас — в маршруте её больше нет.\n"
            if snyato else "")
-        + "\nЕсли причина устранима, отправьте заявку заново. "
-          "Вопросы — супервайзеру."
+        + ("\nИсправьте заявку в приложении: «Мои заявки» → «✏️ Исправить» — "
+           "форму заново заполнять не нужно. Вопросы — супервайзеру."
+           if row["kind"] == "add" else
+           "\nЕсли причина устранима, отправьте заявку заново. "
+           "Вопросы — супервайзеру.")
     )
 
     await notify.notify_user(tg_id, text)
